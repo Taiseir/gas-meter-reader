@@ -1,18 +1,28 @@
 secret.py
+.env
+.env.*
+*.key
 __pycache__/
 *.pyc
 .venv/
 venv/
 
 # data and outputs stay out of git
+GM_sample_images/
 GM_captured_images/
 debug_detection/
 debug_reading/
 debug_crop_*.png
 storyboard_*.png
+# extensions are listed in both cases: git is case-sensitive on Mac, Linux and the Pi
 *.jpg
+*.JPG
 *.jpeg
+*.JPEG
 *.png
+*.PNG
+*.heic
+*.HEIC
 !docs/*.png
 runs/
 .DS_Store

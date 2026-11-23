@@ -28,9 +28,12 @@ been run end to end — treat them as a starting point, not a working baseline.
 
 ## Known issues
 
-- **Dial count is not fixed.** `EXPECTED_GAUGES = 5` is hardcoded in `main.py`.
-  Hale Kahawai has 4 reading dials; Campus Center has 5. This has to become a
-  per-meter setting.
+- **Meter layout is a setting.** `METERS` in `main.py` holds each layout: dial
+  count, which way the 1,000 dial turns, and whether to measure from the
+  pointer hub. Pick one with `--meter 4-dial` or `--meter 5-dial`.
+- **Needle finding is the weak point on blurry photos.** The pointer is grey and
+  the printed digits are black, so the mask can lock onto digits. Checking that
+  neighbouring dials agree catches 180° mistakes, but not every bad read.
 - **Detection needs the internet.** `detection_main.py` posts to a hosted
   Roboflow workflow. A locally trained YOLOv11 model now matches it at 99.5%
   mAP and runs on the Pi, so this should be swapped for local inference.
@@ -44,7 +47,8 @@ been run end to end — treat them as a starting point, not a working baseline.
 python3 -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
 cp secret.example.py secret.py   # then fill in, if using hosted detection
-python main.py
+python main.py                                  # sample image or camera
+python main.py path/to/photos --meter 5-dial    # every photo in a folder
 ```
 
 Never commit `secret.py`. The key printed in the Spring 2026 PDF is public and
