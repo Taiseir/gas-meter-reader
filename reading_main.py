@@ -44,13 +44,26 @@ def _save_debug(name, img):
 
 # ── Tuning ─────────────────────────────────────────────────────────────────────
 
-ON_THRESHOLD_DEG = 4.0
 ZERO_ANGLE = 0.0
+
+# Dial agreement: costs are in fractions of a digit
+PAIR_WEIGHT = 1.0
+FLIP_COST = 0.10
+UNREAD_COST = 0.0
+
+# Crops are resized to this width before reading. The pixel sizes below were
+# tuned on ~260 px dials; high-resolution photos give much larger crops.
+CROP_SIZE = 260
 
 # Circle detection
 HOUGH_DP = 1.2
 HOUGH_PARAM1 = 100
 HOUGH_PARAM2_LIST = (40, 30, 20)
+
+# Hub refinement: search this far from the fitted centre; a hub thinner
+# than this fraction of r is not trusted
+HUB_SEARCH_FRAC = 0.40
+HUB_MIN_RADIUS_FRAC = 0.08
 
 # Full dark mask
 FULL_OUTER_MASK_FRAC = 0.86
@@ -104,14 +117,6 @@ def _to_unified_cw(rel_ang, counter_clockwise):
 def _digit_from_angle(rel_ang):
     return int(rel_ang // 36.0) % 10
 
-def _on_digit(rel_ang, digit):
-    target = (digit * 36.0) % 360.0
-    diff = abs((rel_ang - target + 180.0) % 360.0 - 180.0)
-    return diff <= ON_THRESHOLD_DEG
-
-def _passed_zero(right_rel_ang):
-    return right_rel_ang < 180.0
-
 def _draw_ticks(img, cx, cy, r):
     for i in range(10):
         a = math.radians((ZERO_ANGLE + i * 36.0) % 360.0)
@@ -124,24 +129,59 @@ def _draw_ticks(img, cx, cy, r):
 
     # ── Rule 4 ─────────────────────────────────────────────────────────────────────
 
-def _apply_rule4(digits, rel_angles):
-    corrected = digits[:]
-    for i in range(len(corrected) - 1):
-        current_digit = corrected[i + 1]
-        current_rel = rel_angles[i + 1]
-        right_rel = rel_angles[i]
+    # ── Dial agreement ─────────────────────────────────────────────────────────────
 
-        if not _on_digit(current_rel, current_digit):
-            continue
+def _dial_options(angle):
+    """(unified angle, cost) choices for one dial: the angle as read, or turned
+   180° (pointer tail mistaken for the tip). An unread dial may take any angle."""
+    if angle is None:
+        return [(float(a), UNREAD_COST) for a in np.arange(0.0, 360.0, 2.0)]
+    return [(angle, 0.0), ((angle + 180.0) % 360.0, FLIP_COST)]
 
-        if _passed_zero(right_rel):
-            print(f"    ✅ Rule 4 - dial {i+2}: ON {current_digit}, " f"right passed 0 (rel={right_rel:.1f}°) -> keep {current_digit}" )
-        else:
-            adjusted = (current_digit - 1) % 10
-            corrected[i + 1] = adjusted
-            print(f"    ⚠️ Rule 4 - dial {i+2}: ON {current_digit}, " f"right NOT past 0 (rel={right_rel:.1f}°) -> use {adjusted}" )
+def _pair_cost(lower_ang, upper_ang):
+    """How far the upper dial's position between digits is from what the lower
+   dial (one place to the right) says it must be, in fractions of a digit."""
+    expected = (lower_ang / 36.0) / 10.0
+    actual = (upper_ang / 36.0) % 1.0
+    return abs((actual - expected + 0.5) % 1.0 - 0.5)
 
-    return corrected
+def _resolve_dials(angles):
+    """
+   Pick one angle per dial so neighbouring dials agree. Each dial's position
+   between two digits must match the dial to its right: if the 1,000 dial is
+   at 7.5, the 10,000 dial is 0.75 of the way past its digit. A 180° mistake
+   shifts a dial by 5 digits, which breaks that agreement with its neighbour.
+   Solved exactly along the chain of dials (right -> left).
+   """
+    options = [_dial_options(a) for a in angles]
+    cost = [c for _, c in options[0]]
+    back = []
+    for i in range(1, len(options)):
+        new_cost, links = [], []
+        for ang, own in options[i]:
+            totals = [cost[j] + PAIR_WEIGHT * _pair_cost(options[i - 1][j][0], ang)
+                      for j in range(len(options[i - 1]))]
+            j = int(np.argmin(totals))
+            new_cost.append(totals[j] + own)
+            links.append(j)
+        cost = new_cost
+        back.append(links)
+
+    k = int(np.argmin(cost))
+    chosen = [options[-1][k][0]]
+    for i in range(len(options) - 1, 0, -1):
+        k = back[i - 1][k]
+        chosen.append(options[i - 1][k][0])
+    return list(reversed(chosen))
+
+def _digits_from_angles(angles):
+    """Digits right -> left. Each dial's digit is rounded using the dial to its
+   right, so a needle sitting right on a digit is read correctly."""
+    values = [a / 36.0 for a in angles]
+    digits = [int(values[0]) % 10]
+    for i in range(1, len(values)):
+        digits.append(int(round(values[i] - values[i - 1] / 10.0)) % 10)
+    return digits
 
     # ── Circle detection ───────────────────────────────────────────────────────────
 
@@ -166,6 +206,28 @@ def _calibrate(img_arr):
 
     cx, cy, r = _avg_circles(circles, circles.shape[1])
     return cx, cy, r
+
+def _hub_centre(img_arr, cx, cy, r):
+    """
+   Move the centre onto the needle's pivot hub. The fitted circle follows the
+   printed ring, which can sit off the pivot in blurry or angled photos. The hub
+   is the thickest dark region near the middle, so the peak of the distance
+   transform of the dark pixels lands on its centre.
+   """
+    gray = cv2.cvtColor(img_arr, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(gray, (7, 7), 0)
+
+    search = np.zeros_like(gray)
+    cv2.circle(search, (cx, cy), int(HUB_SEARCH_FRAC * r), 255, -1)
+    thr, _ = cv2.threshold(blur[search > 0].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+
+    dark = np.where((blur < thr) & (search > 0), 255, 0).astype(np.uint8)
+    dist = cv2.distanceTransform(dark, cv2.DIST_L2, 5)
+    _, max_val, _, (hx, hy) = cv2.minMaxLoc(dist)
+
+    if max_val < HUB_MIN_RADIUS_FRAC * r:
+        return cx, cy
+    return int(hx), int(hy)
 
     # ── Masks ──────────────────────────────────────────────────────────────────────
 
@@ -493,7 +555,13 @@ def _read_needle(img_arr, cx, cy, r, gauge_index, debug):
 
     # ── Single dial pipeline ───────────────────────────────────────────────────────
 
-def _run_dial(img_arr, counter_clockwise, gauge_index, debug):
+def _run_dial(img_arr, counter_clockwise, gauge_index, debug, hub_centre=False):
+    h, w = img_arr.shape[:2]
+    if w != CROP_SIZE:
+        scale = CROP_SIZE / w
+        interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_CUBIC
+        img_arr = cv2.resize(img_arr, (CROP_SIZE, max(1, round(h * scale))), interpolation=interp)
+
     calib = _calibrate(img_arr)
     if calib is None:
         if debug:
@@ -502,12 +570,17 @@ def _run_dial(img_arr, counter_clockwise, gauge_index, debug):
 
     cx, cy, r = calib
     print(f"        ⭕ Circle: centre=({cx},{cy}) r={r}px")
+    if hub_centre:
+        hx, hy = _hub_centre(img_arr, cx, cy, r)
+        if (hx, hy) != (cx, cy):
+            print(f"        🎯 Hub: centre=({hx},{hy})  moved {math.hypot(hx - cx, hy - cy):.1f}px")
+        cx, cy = hx, hy
     tip, abs_ang, raw_rel_ang, conf = _read_needle(img_arr, cx, cy, r, gauge_index, debug)
 
     if tip is None:
         if debug:
             _save_debug(f"failed_crop_{gauge_index}.png", img_arr)
-        return 0, 0.0, 0.0
+        return 0, None, 0.0
 
     rel_ang_cw = _to_unified_cw(raw_rel_ang, counter_clockwise)
     digit = _digit_from_angle(rel_ang_cw)
@@ -517,7 +590,11 @@ def _run_dial(img_arr, counter_clockwise, gauge_index, debug):
     return int(digit), float(rel_ang_cw), float(conf)
     # ── Public API ─────────────────────────────────────────────────────────────────
 
-def r_main(cropped_gauges, debug=False):
+def r_main(cropped_gauges, debug=False, first_ccw=False, hub_centre=False):
+    # first_ccw: True if the 1,000 dial turns counter-clockwise. Neighbouring
+    # dials always alternate, but which way the 1,000 dial turns differs per meter.
+    # hub_centre: measure angles from the needle's hub instead of the fitted
+    # circle. Helps meters whose pointer hub is round; hurts teardrop pointers.
     n = len(cropped_gauges)
     if n == 0:
         print("   ⚠️ No gauge crops to read.")
@@ -532,22 +609,28 @@ def r_main(cropped_gauges, debug=False):
     confidences = []
 
     for i, crop in enumerate(cropped_gauges):
-        ccw = (i % 2 == 1)        # 1k=CW, 10k=CCW, 100k=CW, 1M=CCW
+        ccw = (i % 2 == 1) != first_ccw   # default: 1k=CW, 10k=CCW, 100k=CW, 1M=CCW
         place = 1000 * (10 ** i)
 
         print(f"\n    ── Dial {i+1}   [{place:>12,} place]   " f"({'CCW ↺' if ccw else 'CW ↻'})    " f"{crop.shape[1]}×{crop.shape[0]} px" )
 
-        d, a, c = _run_dial(crop, counter_clockwise=ccw, gauge_index=i + 1, debug=debug, )
+        d, a, c = _run_dial(crop, counter_clockwise=ccw, gauge_index=i + 1, debug=debug, hub_centre=hub_centre, )
 
         digits.append(d)
         rel_angles.append(a)
         confidences.append(c)
 
     print(f"\n     Raw digits    (right->left) : {digits}")
-    print(f"     Rel angles     (right->left) : {[f'{a:.1f}°' for a in rel_angles]}")
+    print(f"     Rel angles     (right->left) : {[f'{a:.1f}°' if a is not None else 'None' for a in rel_angles]}")
     print(f"     Confidence     (right->left) : {[f'{c:.2f}' for c in confidences]}")
-    print("\n   Applying Rule 4 ...")
-    corrected = _apply_rule4(digits, rel_angles)
+    print("\n   Checking neighbouring dials agree ...")
+    chosen = _resolve_dials(rel_angles)
+    for i, (a, b) in enumerate(zip(rel_angles, chosen)):
+        if a is None:
+            print(f"    🔧 Dial {i+1}: unread -> {b:.1f}° (inferred from neighbours)")
+        elif _circular_diff_deg(a, b) > 1.0:
+            print(f"    🔧 Dial {i+1}: {a:.1f}° -> {b:.1f}°")
+    corrected = _digits_from_angles(chosen)
     print(f"    Corrected   (right->left) : {corrected}")
 
     reading = sum(d * 1000 * (10 ** i) for i, d in enumerate(corrected))

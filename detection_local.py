@@ -84,12 +84,18 @@ def _cluster_rows(boxes, height_multiplier=0.70):
 
 
 def _select_meter_dials(rows, expected_gauges):
-    # Reading dials are the top row. The bottom row holds test dials
-    # ("half foot", "two feet") that are not part of the reading.
-    # Returned right -> left (1,000 place first), the order reading_main expects.
+    # Reading dials are the top row, returned right -> left (1,000 place first),
+    # the order reading_main expects. On a 5-dial meter the 10,000,000 dial sits
+    # bottom-left, so extra dials come from the bottom row, left first. The rest
+    # of the bottom row holds test dials ("half foot", "five feet") that are not
+    # part of the reading.
     if not rows:
         return []
-    return sorted(rows[0], key=lambda b: (b["x1"] + b["x2"]) / 2, reverse=True)
+    selected = sorted(rows[0], key=lambda b: (b["x1"] + b["x2"]) / 2, reverse=True)
+    if len(rows) > 1 and len(selected) < expected_gauges:
+        bottom_row = sorted(rows[1], key=lambda b: (b["x1"] + b["x2"]) / 2)
+        selected.extend(bottom_row[:expected_gauges - len(selected)])
+    return selected
 
 
 def _save_debug_image(image, boxes, selected):
@@ -124,7 +130,7 @@ def d_main(image_path, expected_gauges=5, debug=False):
     print(f"      Clustered into {len(rows)} row(s): {[len(r) for r in rows]}")
 
     selected = _select_meter_dials(rows, expected_gauges)
-    print(f"\n      Selected {len(selected)} dial(s) (top row, right -> left):")
+    print(f"\n      Selected {len(selected)} dial(s) (top row right -> left, then bottom-left):")
     for i, b in enumerate(selected):
         print(f"        Dial {i+1}: cx={b['cx']:.0f} cy={b['cy']:.0f} "
               f"box=[{b['x1']},{b['y1']} -> {b['x2']},{b['y2']}] conf={b['conf']:.2f}")
