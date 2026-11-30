@@ -28,7 +28,7 @@ Everything runs locally: no internet connection or API key is needed.
 | `reading_combined.py` | Experiment: the model checked by the OpenCV needle finders. Not used: no better than the model alone. |
 | `detection_local.py` | Older reader (`--reader opencv`): finds the dials with a local YOLO model (`models/best.pt`). |
 | `reading_main.py` | Older reader: reads each needle (ray / contour / line), then checks neighbouring dials agree. |
-| `training/` | Annotate photos, train and evaluate the pose model. |
+| `training/` | Annotate photos, train and evaluate the pose model. `python training/annotate.py DATASET` opens the annotator; its *Add photos* button takes a folder of photos to label for training. |
 | `RP_Camera/capture.py` | Raspberry Pi camera capture (picamera2). |
 | `reading_ensemble.py`, `ensemble_utils.py`, `classifier_infer.py` | Older ensemble reader from Spring 2026. Not used by `main.py`. |
 

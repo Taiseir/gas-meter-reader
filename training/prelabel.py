@@ -168,6 +168,54 @@ def prelabel(img_bgr, meter, truth=None):
     return dials, list(reversed(digits))  # digits left -> right
 
 
+def prelabel_model(img_bgr, meter=None):
+    """Starting annotations from the keypoint model (reading_pose), which is much
+    closer than the OpenCV reader, so there is less to correct. meter None = let
+    the model work it out. Returns (meter, dials, digits left -> right)."""
+    import reading_pose as rp
+    meter, reading, found, tilt = rp.find_dials(img_bgr, meter)
+    digits, _ = rp.digits_of(rp.needle_angles(reading, meter, tilt)) if reading else ([], 0)
+    order = {id(d): i for i, d in enumerate(reading)}
+    dials = []
+    for d in found:
+        box = [round(d["x1"]), round(d["y1"]), round(d["x2"]), round(d["y2"])]
+        if id(d) not in order:  # test dials, and reading-type dials beyond the meter's count
+            dials.append({"box": box, "cls": "test", "order": None, "pivot": None, "tip": None})
+            continue
+        # the ring's size from the circle in the box, its centre from the model
+        f = fit_face(img_bgr, box)
+        dials.append({"box": box, "cls": "reading", "order": order[id(d)],
+                      "pivot": [round(v, 1) for v in d["pivot"]], "tip": [round(v, 1) for v in d["tip"]],
+                      "face": [round(d["face"][0], 1), round(d["face"][1], 1), round(f[2], 1)],
+                      "guess": "model"})
+    return meter, dials, [int(x) for x in reversed(digits)]
+
+
+def add_photo(image_bgr, name, source, meter, out):
+    """Add one photo to the dataset folder out: an upright JPEG copy (max side
+    MAX_SIDE) in out/images/ and its starting annotation, returned as the entry.
+    meter "4-dial"/"5-dial", or None to let the model decide. Uses the keypoint
+    model; without it (no ultralytics 8.4 or no models/dial_pose.pt) the older
+    OpenCV reader, which needs the meter type (4-dial when not given)."""
+    h, w = image_bgr.shape[:2]
+    scale = MAX_SIDE / max(h, w)
+    if scale < 1:
+        image_bgr = cv2.resize(image_bgr, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
+    (out / "images").mkdir(parents=True, exist_ok=True)
+    cv2.imwrite(str(out / "images" / name), image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    try:
+        meter, dials, pred = prelabel_model(image_bgr, meter)
+    except Exception as exc:  # model missing or ultralytics too old
+        print(f"  keypoint model unavailable ({exc}); using the OpenCV reader")
+        meter = meter or "4-dial"
+        dials, pred = prelabel(image_bgr, meter)
+        for d in dials:
+            if d["cls"] == "reading":
+                d["face"] = [round(v, 1) for v in fit_face(image_bgr, d["box"])]
+    return {"source": source, "meter": meter, "width": image_bgr.shape[1], "height": image_bgr.shape[0],
+            "truth": None, "pred": pred, "status": "auto", "dials": dials}
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("source", type=Path)
