@@ -1,4 +1,5 @@
 opencv-python
 numpy
-inference-sdk
-ultralytics
+ultralytics>=8.4   # YOLO26 (models/dial_pose*.pt) needs 8.4+
+pillow-heif        # iPhone HEIC photos (image_io.py)
+openpyxl           # --by-folder: readings.xlsx (excel_report.py)

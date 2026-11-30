@@ -25,4 +25,15 @@ storyboard_*.png
 *.HEIC
 !docs/*.png
 runs/
+readings.csv
+*.csv
+*.CSV
 .DS_Store
+# model weights: only the ones in models/ are committed
+# (train.py downloads yolo26n-pose.pt starting weights into the folder it runs in)
+*.pt
+!models/*.pt
+*.xlsx
+
+# docs kept on this computer only (deleted from GitHub on purpose)
+training/README.md

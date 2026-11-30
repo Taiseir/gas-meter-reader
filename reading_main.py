@@ -179,8 +179,12 @@ def _digits_from_angles(angles):
    right, so a needle sitting right on a digit is read correctly."""
     values = [a / 36.0 for a in angles]
     digits = [int(values[0]) % 10]
+    below = values[0]  # the dial to the right, as already decided (digit + its own fraction)
     for i in range(1, len(values)):
-        digits.append(int(round(values[i] - values[i - 1] / 10.0)) % 10)
+        # compare with the decided value, not the raw needle: a needle at 9.9 that
+        # was read as 0 (the dial to its right had passed 0) must count as 0.0x here
+        digits.append(int(round(values[i] - below / 10.0)) % 10)
+        below = digits[-1] + below / 10.0
     return digits
 
     # ── Circle detection ───────────────────────────────────────────────────────────
@@ -397,8 +401,7 @@ def _line_angle(reading_mask, cx, cy, r):
     best_ang = None
     best_score = -1e9
 
-    for line in lines:
-        x1, y1, x2, y2 = line[0]
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
 
         d1 = float(np.hypot(x1 - cx, y1 - cy))
         d2 = float(np.hypot(x2 - cx, y2 - cy))

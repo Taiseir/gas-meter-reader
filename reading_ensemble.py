@@ -257,8 +257,7 @@ def _line_angle(reading_mask, cx, cy, r):
     best_ang = None
     best_score = -1e9
 
-    for line in lines:
-        x1, y1, x2, y2 = line[0]
+    for x1, y1, x2, y2 in np.asarray(lines).reshape(-1, 4):
         d1 = float(np.hypot(x1 - cx, y1 - cy))
         d2 = float(np.hypot(x2 - cx, y2 - cy))
         near = min(d1, d2)
