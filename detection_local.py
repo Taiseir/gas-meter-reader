@@ -1,9 +1,10 @@
 """
 detection_local.py - dial detection using our own YOLO model, on this machine.
 
-Drop-in replacement for detection_main.py. No API key, no internet.
+Finds the meter dials with a local YOLO model. No API key, no internet.
 """
 
+import math
 import os
 from pathlib import Path
 
@@ -61,26 +62,63 @@ def _build_boxes(result, img_w, img_h, pad=BOX_PAD):
     return boxes
 
 
-def _cluster_rows(boxes, height_multiplier=0.70):
-    if not boxes:
+ROW_GAP = 0.70     # a dial further than this x its height from its row's line starts a new row
+MAX_ROW_TILT = 20.0  # degrees; a steeper top row is more likely mis-grouped than tilted
+
+
+def group_rows(pts, mult=ROW_GAP):
+    """Group dials into rows. pts: [(cx, cy, h)]. Returns rows as lists of
+    indices, top row first.
+
+    On a tilted photo the dials of one row sit on a slanted line, so the lowest
+    dial of the top row can be about as low as the highest dial of the row
+    below. Comparing each dial with the previous one (the old rule) then chained
+    a bottom-row dial into the top row. Instead: group by distance from the
+    row's mean height, take the slope of the top row, level the photo by that
+    slope and group again."""
+    def chain(ys):
+        rows = []
+        for i in sorted(range(len(pts)), key=lambda i: ys[i]):
+            if rows:
+                row = rows[-1]
+                mean_y = sum(ys[j] for j in row) / len(row)
+                mean_h = (sum(pts[j][2] for j in row) / len(row) + pts[i][2]) / 2
+                if abs(ys[i] - mean_y) <= mult * mean_h:
+                    row.append(i)
+                    continue
+            rows.append([i])
+        return rows
+
+    if not pts:
         return []
-    by_y = sorted(boxes, key=lambda b: (b["y1"] + b["y2"]) / 2)
-    rows, current = [], [by_y[0]]
-    for box in by_y[1:]:
-        prev = current[-1]
-        prev_cy = (prev["y1"] + prev["y2"]) / 2
-        curr_cy = (box["y1"] + box["y2"]) / 2
-        avg_h = ((prev["y2"] - prev["y1"]) + (box["y2"] - box["y1"])) / 2
-        if abs(curr_cy - prev_cy) > height_multiplier * avg_h:
-            rows.append(current)
-            current = [box]
-        else:
-            current.append(box)
-    rows.append(current)
-    for i, row in enumerate(rows):
-        rows[i] = sorted(row, key=lambda b: (b["x1"] + b["x2"]) / 2)
-    rows.sort(key=lambda r: sum((b["y1"] + b["y2"]) / 2 for b in r) / len(r))
-    return rows
+    ys = [p[1] for p in pts]
+    rows = chain(ys)
+    slope = _slope([pts[i] for i in rows[0]])
+    if slope:
+        x0 = sum(p[0] for p in pts) / len(pts)
+        ys = [p[1] - slope * (p[0] - x0) for p in pts]
+        rows = chain(ys)
+    return sorted(rows, key=lambda r: sum(ys[i] for i in r) / len(r))
+
+
+def _slope(row):
+    """Least-squares slope (dy/dx) of dial centres [(cx, cy, ...)]; 0 when it
+    can't be told or is steeper than MAX_ROW_TILT."""
+    if len(row) < 2:
+        return 0.0
+    mx = sum(p[0] for p in row) / len(row)
+    my = sum(p[1] for p in row) / len(row)
+    sxx = sum((p[0] - mx) ** 2 for p in row)
+    if sxx == 0:
+        return 0.0
+    s = sum((p[0] - mx) * (p[1] - my) for p in row) / sxx
+    return s if abs(math.degrees(math.atan(s))) <= MAX_ROW_TILT else 0.0
+
+
+def _cluster_rows(boxes, height_multiplier=ROW_GAP):
+    pts = [((b["x1"] + b["x2"]) / 2, (b["y1"] + b["y2"]) / 2, b["y2"] - b["y1"]) for b in boxes]
+    rows = [[boxes[i] for i in r] for r in group_rows(pts, height_multiplier)]
+    return [sorted(row, key=lambda b: (b["x1"] + b["x2"]) / 2) for row in rows]
 
 
 def _select_meter_dials(rows, expected_gauges):
@@ -111,14 +149,13 @@ def _save_debug_image(image, boxes, selected):
 
 
 def d_main(image_path, expected_gauges=5, debug=False):
-    image = cv2.imread(str(image_path))
-    if image is None:
-        raise FileNotFoundError(f"Could not read image: {image_path}")
+    from image_io import load_image
+    image = load_image(image_path)  # JPG, PNG or HEIC, upright
     h, w = image.shape[:2]
     print(f"      Image: {image_path}  ({w}x{h})")
 
     model = _load_model()
-    result = model.predict(source=str(image_path), conf=CONFIDENCE, verbose=False)[0]
+    result = model.predict(source=image, conf=CONFIDENCE, verbose=False)[0]
 
     boxes = _build_boxes(result, w, h)
     print(f"      Detected {len(boxes)} dial(s) at conf >= {CONFIDENCE}")
