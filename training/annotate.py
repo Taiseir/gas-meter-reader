@@ -3,14 +3,20 @@ training/annotate.py - check and correct the dial annotations in your browser.
 
 usage: python training/annotate.py DATASET [--port 8765]
 
-DATASET is the folder prelabel.py made (it holds images/ and annotations.json).
-Opens http://127.0.0.1:8765 in your browser. Everything stays on this computer.
-Each change is saved to annotations.json straight away. Stop with Ctrl-C.
+DATASET is the folder prelabel.py made (it holds images/ and annotations.json),
+or a new folder to start a dataset in. Opens http://127.0.0.1:8765 in your
+browser. Everything stays on this computer: "Add photos" copies a folder of
+photos (or single photos) from the browser into DATASET/images/ and marks their
+dials with the keypoint model, ready to check. Each change is saved to
+annotations.json straight away. Stop with Ctrl-C.
 Don't run prelabel.py on the same folder at the same time.
 """
 import argparse
 import json
 import os
+import re
+import sys
+import tempfile
 import threading
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +24,48 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlparse
 
 LOCK = threading.Lock()
+MODEL_LOCK = threading.Lock()  # one photo through the model at a time
+ROOT = Path(__file__).resolve().parent.parent
+PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif"}
+METER_FOLDERS = {"4-dial", "5-dial"}
+
+
+def _parts(rel):
+    return [p for p in re.split(r"[\\/]+", rel) if p not in ("", ".", "..")]
+
+
+def upload_name(rel):
+    """File name in images/ for an added photo, from its path inside the chosen
+    folder (the same naming as prelabel.safe_name)."""
+    parts = _parts(rel)
+    stem = "__".join(parts[:-1] + [Path(parts[-1]).stem]) if parts else "photo"
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", stem) + ".jpg"
+
+
+def add_upload(dataset, rel, data, meter):
+    """Add one photo sent from the browser. Returns (name, entry), or (name, None)
+    if a photo with that name is already in the dataset."""
+    for p in (str(ROOT), str(ROOT / "training")):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import image_io
+    from prelabel import add_photo
+    name = upload_name(rel)
+    with LOCK:
+        if name in json.loads((dataset / "annotations.json").read_text()):
+            return name, None
+    if meter not in METER_FOLDERS:  # auto: a "4-dial"/"5-dial" folder says it, else the model decides
+        meter = next((p.lower() for p in _parts(rel) if p.lower() in METER_FOLDERS), None)
+    fd, tmp = tempfile.mkstemp(suffix=Path(rel).suffix.lower())
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        img = image_io.load_image(tmp)
+    finally:
+        os.remove(tmp)
+    with MODEL_LOCK:
+        entry = add_photo(img, name, "/".join(_parts(rel)), meter, dataset)
+    return name, entry
 
 
 def make_handler(dataset):
@@ -67,6 +115,32 @@ def make_handler(dataset):
 
         def do_POST(self):
             url = urlparse(self.path)
+            # only this page may change the dataset, not some other website open in the browser
+            origin = self.headers.get("Origin")
+            if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
+                return self._send("forbidden", "text/plain", 403)
+            if url.path == "/api/add":
+                q = parse_qs(url.query)
+                rel, meter = q.get("path", [""])[0], q.get("meter", ["auto"])[0]
+                data = self.rfile.read(int(self.headers["Content-Length"]))
+                if Path(rel).suffix.lower() not in PHOTO_EXTS:
+                    return self._send("not a JPG, PNG or HEIC photo", "text/plain", 400)
+                try:
+                    name, entry = add_upload(dataset, rel, data, meter)
+                except FileNotFoundError:  # cv2 couldn't decode it
+                    return self._send(f"{Path(rel).name} is not a readable photo", "text/plain", 400)
+                except Exception as exc:
+                    print(f"Could not add {rel}: {exc}")
+                    return self._send(f"could not add {Path(rel).name}: {exc}", "text/plain", 500)
+                if entry is None:
+                    return self._send(json.dumps({"skipped": True, "name": name}))
+                with LOCK:
+                    ann = load()
+                    ann.setdefault(name, entry)
+                    save(ann)
+                print(f"Added {rel} ({entry['meter']}, model reads {''.join(map(str, entry['pred'])) or '-'})")
+                return self._send(json.dumps({"row": {"name": name, "meter": entry["meter"],
+                                                      "status": "auto", "truth": None}}))
             if url.path != "/api/ann":
                 return self._send("not found", "text/plain", 404)
             name = parse_qs(url.query)["name"][0]
@@ -119,6 +193,16 @@ PAGE = r"""<!doctype html>
   <select id="filter"><option value="auto">To check</option><option value="all">All</option>
    <option value="checked">Checked</option><option value="excluded">Excluded</option></select>
   <div id="count" class="dim" style="margin-top:6px;font-size:12px"></div>
+  <div style="font-weight:600;margin:12px 0 6px">Add photos</div>
+  <select id="addMeter" title="Which meter is in the photos"><option value="auto">Meter: auto</option>
+   <option value="4-dial">Meter: 4-dial</option><option value="5-dial">Meter: 5-dial</option></select>
+  <div style="display:flex;gap:6px;margin-top:6px">
+   <button id="addFolder" title="Add every photo in a folder (and its subfolders)">Folder&hellip;</button>
+   <button id="addFiles" title="Add single photos">Photos&hellip;</button>
+  </div>
+  <input type="file" id="pickFolder" webkitdirectory multiple hidden>
+  <input type="file" id="pickFiles" multiple accept=".jpg,.jpeg,.png,.heic,.heif" hidden>
+  <div id="addStatus" class="dim" style="margin-top:6px;font-size:12px"></div>
  </header>
  <div id="list"></div>
 </div>
@@ -184,6 +268,7 @@ async function persist(status) {
   setTimeout(() => $("saved").textContent = "", 1200);
 }
 async function step(dir, status) {
+  if (!entry) return;
   const list = shown().map(r => r.name);
   let i = list.indexOf(cur);
   if (status || JSON.stringify(entry) !== original) await persist(status);
@@ -446,6 +531,7 @@ function hookDial(c, d, view) {
   };
 }
 function turnRings(dir) {  // turn every ring on the photo (the photo's rotation), +1 = clockwise
+  if (!entry) return;
   entry.tilt = Math.round((tilt + dir * TURN_STEP) * 10) / 10;
   render();
 }
@@ -456,7 +542,7 @@ function turnDial(d, dir) {  // turn one dial's ring only (a dial printed or see
 }
 $("rotL").onclick = () => turnRings(-1);
 $("rotR").onclick = () => turnRings(1);
-$("rotAuto").onclick = () => { delete entry.tilt; render(); };
+$("rotAuto").onclick = () => { if (entry) { delete entry.tilt; render(); } };
 let drag = null, dialEnd = null, wheelTimer = null;
 $("over").onmousedown = e => { const s = $("over")._s, r = $("over").getBoundingClientRect(); const x = (e.clientX - r.left) / s, y = (e.clientY - r.top) / s; drag = {x, y, box: null}; };
 $("over").onmousemove = e => {
@@ -471,12 +557,12 @@ window.addEventListener("mouseup", () => {
     entry.dials.push({box: drag.box.map(Math.round), cls: "reading", order: null, pivot: null, tip: null});
   drag = null; render();
 });
-$("meter").onchange = () => { entry.meter = $("meter").value; render(); };
+$("meter").onchange = () => { if (entry) { entry.meter = $("meter").value; render(); } };
 $("prev").onclick = () => step(-1);
 $("next").onclick = () => step(1);
 $("done").onclick = () => step(1, "checked");
 $("excl").onclick = () => step(1, "excluded");
-$("reset").onclick = () => { entry = JSON.parse(original); $("meter").value = entry.meter; render(); };
+$("reset").onclick = () => { if (!entry) return; entry = JSON.parse(original); $("meter").value = entry.meter; render(); };
 $("filter").onchange = () => { renderList(); const s = shown(); if (s.length && !s.find(r => r.name === cur)) open(s[0].name); };
 document.onkeydown = e => {
   if (e.target.tagName === "SELECT") return;
@@ -488,7 +574,46 @@ document.onkeydown = e => {
   else if (e.key === "]") turnRings(1);
 };
 window.onresize = () => entry && render();
-(async () => { rows = await api("/api/list"); const s = shown(); renderList(); if (s.length) open(s[0].name); else if (rows.length) open(rows[0].name); })();
+
+// ── adding photos ──
+$("addFolder").onclick = () => $("pickFolder").click();
+$("addFiles").onclick = () => $("pickFiles").click();
+$("pickFolder").onchange = e => { addPhotos(e.target.files); e.target.value = ""; };
+$("pickFiles").onchange = e => { addPhotos(e.target.files); e.target.value = ""; };
+let adding = false;
+async function addPhotos(files) {
+  if (adding) return;
+  files = [...files].filter(f => /\.(jpe?g|png|heic|heif)$/i.test(f.name));
+  if (!files.length) { $("addStatus").textContent = "No JPG, PNG or HEIC photos there."; return; }
+  adding = true; $("addFolder").disabled = $("addFiles").disabled = true;
+  const meter = $("addMeter").value;
+  let added = 0, skipped = 0, failed = 0, firstNew = null, lastError = "";
+  for (let i = 0; i < files.length; i++) {
+    const f = files[i], path = f.webkitRelativePath || f.name;
+    $("addStatus").textContent = `Adding ${i + 1} of ${files.length}: ${f.name}`;
+    try {
+      const r = await fetch(`/api/add?meter=${meter}&path=${encodeURIComponent(path)}`, {method: "POST", body: f});
+      if (!r.ok) throw new Error(await r.text());
+      const res = await r.json();
+      if (res.skipped) { skipped++; continue; }
+      added++; firstNew = firstNew || res.row.name;
+      rows.push(res.row); rows.sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0);
+      renderList();
+    } catch (err) { failed++; lastError = String(err.message || err); }
+  }
+  const st = $("addStatus");
+  st.textContent = `Added ${added}` + (skipped ? `, ${skipped} already here` : "") +
+    (failed ? `, ${failed} failed (${lastError})` : "") + (added ? ". They are under To check." : ".");
+  st.className = failed ? "bad" : "dim";
+  adding = false; $("addFolder").disabled = $("addFiles").disabled = false;
+  if (firstNew && (!entry || $("filter").value === "auto")) open(firstNew);
+}
+
+(async () => {
+  rows = await api("/api/list"); const s = shown(); renderList();
+  if (s.length) open(s[0].name); else if (rows.length) open(rows[0].name);
+  else $("summary").innerHTML = `<span class="dim">No photos yet: add a folder of photos with <b>Add photos</b> on the left.</span>`;
+})();
 </script></body></html>
 """
 
@@ -499,8 +624,11 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
-    if not (args.dataset / "annotations.json").exists():
-        raise SystemExit(f"No annotations.json in {args.dataset}. Run prelabel.py first.")
+    ann_path = args.dataset / "annotations.json"
+    if not ann_path.exists():
+        (args.dataset / "images").mkdir(parents=True, exist_ok=True)
+        ann_path.write_text("{}")
+        print(f"Started a new dataset in {args.dataset.resolve()}: add photos with Add photos on the page.")
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.dataset))
     url = f"http://127.0.0.1:{args.port}"
     print(f"Annotator running at {url}  (Ctrl-C to stop)")
