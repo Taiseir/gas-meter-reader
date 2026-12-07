@@ -1,32 +1,11 @@
 """
-training/evaluate.py - score the keypoint model against the current reader.
+training/evaluate.py - score the keypoint model against the old reader.
 
 usage: python training/evaluate.py DATASET [--split test] [--include-auto] [--dots-truth] [--no-old]
                                     [--given-meter]
 
-For every photo in the split (held-out locations by default) the correct
-reading is:
-  - checked photos with a spreadsheet reading (the star in the annotator):
-    the spreadsheet reading, so a tilted photo whose correct dots give a
-    slightly different number is still scored against the real answer;
-  - other checked photos: the reading the corrected dots give;
-  - with --include-auto, unchecked photos too, only where the spreadsheet
-    has the answer.
-Checked photos where the dots and the spreadsheet disagree are listed at the
-end, so you can look for spreadsheet mistakes. --dots-truth uses the dots
-for every checked photo instead.
-A photo with a needle marked hidden has no reading from its dots, so it is
-scored only when the spreadsheet has the reading (and not with --dots-truth);
-hidden needles are left out of the needle angle error.
-
-Needles are measured from the centre of the printed number ring to the tip.
-At the end (or alone, with --centre-check) it shows, for checked photos with a
-spreadsheet reading, whether measuring from the hub or from the ring centre
-matches the spreadsheet more often.
-
-Both readers get one photo at a time (no multi-photo vote). The current reader
-is told the meter type; the keypoint model has to work it out itself, unless
---given-meter (as main.py runs it, with --meter).
+Each photo is scored against its spreadsheet reading where known, otherwise
+against the reading its checked dots give.
 """
 import argparse
 import contextlib
@@ -45,6 +24,7 @@ import reading_main as rd      # noqa: E402
 import reading_pose as rp      # noqa: E402
 
 
+# The older OpenCV reader, run the same way main.py --reader opencv runs it (output hidden)
 def old_reader(path, meter):
     lay = LAYOUTS[meter]
     with contextlib.redirect_stdout(io.StringIO()):
@@ -57,10 +37,12 @@ def old_reader(path, meter):
 
 def match_dials(pred, entry):
     """Pair each annotated reading dial with the predicted dial nearest its box centre."""
+    # Only reading dials with a visible needle can be compared
     pairs = []
     for d in entry["dials"]:
         if d["cls"] != "reading" or not d.get("pivot") or d.get("hidden"):
             continue
+        # Nearest predicted dial to this box's centre; it must be within half a box width
         cx, cy = (d["box"][0] + d["box"][2]) / 2, (d["box"][1] + d["box"][3]) / 2
         best = min(pred, key=lambda p: (p["cx"] - cx) ** 2 + (p["cy"] - cy) ** 2, default=None)
         if best is not None and best["pivot"] is not None and \
@@ -83,6 +65,7 @@ def main():
                     help="only compare hub- vs ring-measured readings with the spreadsheet (no model needed)")
     args = ap.parse_args()
 
+    # ── Step 1: decide which photos to score, and the correct reading of each ──
     ann = load_annotations(args.dataset)
     if args.centre_check:
         centre_check(ann)
@@ -90,6 +73,7 @@ def main():
     cases = []
     disagree = []  # (name, spreadsheet, dots) for checked photos
     for name, e in sorted(ann.items()):
+        # skip photos from other splits (by default only the held-out test locations)
         if args.split != "all" and split_of(location(e)) != args.split:
             continue
         status = e.get("status", "auto")
@@ -110,16 +94,20 @@ def main():
     if not cases:
         raise SystemExit("No photos to score in this split yet. Check some photos from its locations.")
 
+    # ── Step 2: read every photo with both readers and count what they got right ──
+    # score["..."] = [right, total]; per_loc[location] = [photos, new right, old right]
     score = defaultdict(lambda: [0, 0])  # name -> [hits, total]
     errs, per_loc = [], defaultdict(lambda: [0, 0, 0])
     for k, (name, e, truth) in enumerate(cases, 1):
         path = args.dataset / "images" / name
         new = rp.read_pose(path, meter=e["meter"] if args.given_meter else None)
         got_new = new["digits"]
+        # True counts as 1 when added, so this adds 1 for an exact reading
         score["new exact"][0] += got_new == truth
         score["new meter type"][0] += new["meter"] == e["meter"]
         score["new digits"][0] += sum(a == b for a, b in zip(got_new, truth)) if len(got_new) == len(truth) else 0
         score["new digits"][1] += len(truth)
+        # Needle angle error: compare the annotated needle with the model's, dial by dial
         for d, p in match_dials(new["dials"], e):  # ring centre -> tip, as the reading uses
             want = unified_angle(dial_centre(d), d["tip"], d["order"], e["meter"], d.get("turn", 0.0),
                                  ring_squash(d))
@@ -139,9 +127,11 @@ def main():
             line += f"  old {''.join(map(str, got_old)) or '-'}"
         print(line)
 
+    # ── Step 3: print the scores ──
     n = len(cases)
     print(f"\n{'━' * 64}\n  {n} photos, split = {args.split}  (single photos, no vote)\n{'━' * 64}")
     print(f"  {'':<22}{'keypoint model':>18}{'current reader':>18}")
+    # old(...) formats the older reader's column (empty with --no-old)
     old = lambda key, total=None: "" if args.no_old else f"{score[key][0]:>4} / {total or score[key][1]:<9}"
     print(f"  {'exact readings':<22}{score['new exact'][0]:>8} / {n:<7}  {old('old exact', n)}")
     print(f"  {'digits right':<22}{score['new digits'][0]:>8} / {score['new digits'][1]:<7}  {old('old digits')}")
@@ -151,6 +141,7 @@ def main():
         within = sum(e <= 10 for e in errs) / len(errs)
         print(f"  needle angle error: median {statistics.median(errs):.1f}°, within 10° for {within:.0%} of {len(errs)} dials")
     print(f"{'━' * 64}")
+    # one line per location: how many photos each reader got exactly right
     for loc, (cnt, new_ok, old_ok) in sorted(per_loc.items()):
         print(f"  {new_ok:>3}/{cnt:<3} new" + ("" if args.no_old else f"   {old_ok:>3}/{cnt:<3} old") + f"   {loc}")
     if disagree:
@@ -166,6 +157,7 @@ def centre_check(ann):
     """Which centre makes the dots read like the spreadsheet: the hub (blue dot)
     or the printed ring (yellow cross)? Uses every checked photo with a
     spreadsheet reading, in all splits (no model involved)."""
+    # Four ways to measure the needle from the annotated dots; count which matches the spreadsheet most
     ways = {"hub": ("hub", "hand"), "ring": ("ring", "hand"),
             "ring, oval from box": ("ring", "box"), "ring, always round": ("ring", "circle")}
     hits, n = dict.fromkeys(ways, 0), 0
@@ -173,6 +165,7 @@ def centre_check(ann):
         sheet = e.get("truth")
         if e.get("status") != "checked" or not sheet:
             continue
+        # {way: digits} for this photo
         got = {w: digits_from_annotation(e, centre=c, oval=o) for w, (c, o) in ways.items()}
         if None in got.values():
             continue

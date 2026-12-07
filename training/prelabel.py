@@ -1,19 +1,10 @@
 """
 training/prelabel.py - make starting annotations for the dial keypoint model.
 
-For every photo under SOURCE (any depth; HEIC or JPG):
-  1. save an upright JPEG copy into OUT/images/ (max side MAX_SIDE),
-  2. find all dials with the current YOLO detector,
-  3. mark which ones make up the reading (from the "4-dial"/"5-dial" folder name),
-  4. read each reading dial with the current OpenCV reader and store its pivot
-     and needle tip,
-  5. attach the correct digits from the readings spreadsheet where known.
-
-Everything goes into OUT/annotations.json, which annotate.py lets a person check
-and correct. Photos already in annotations.json are skipped, so it can be re-run
-after adding photos. Nothing here is uploaded anywhere.
-
 usage: python training/prelabel.py SOURCE OUT [--truth readings.xlsx ...]
+
+Copies each photo into OUT/images/ and marks its dials with the old reader in
+OUT/annotations.json, ready to check in annotate.py. Photos already done are skipped.
 """
 import argparse
 import contextlib
@@ -29,22 +20,26 @@ import cv2
 import numpy as np
 from PIL import Image, ImageOps
 
+# Add the project folder to sys.path so the readers can be imported from training/
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 import detection_local as det  # noqa: E402
 import reading_main as rd      # noqa: E402
 from common import fit_face    # noqa: E402
 
+# Photos are shrunk to at most MAX_SIDE px on their long side: plenty for the dials, much less disk space
 MAX_SIDE = 2048
 EXTS = {".jpg", ".jpeg", ".png", ".heic"}
 TIP_FRAC = 0.75  # where along the needle to place the tip guess (fraction of radius)
 
+# same layouts as main.METERS
 LAYOUTS = {
     "4-dial": {"dials": 4, "first_ccw": False, "hub_centre": False},
     "5-dial": {"dials": 5, "first_ccw": True, "hub_centre": True},
 }
 
 
+# The meter type comes from a folder in the photo's path named "4-dial" or "5-dial"
 def meter_type(path):
     for part in path.parts:
         if part.lower() in LAYOUTS:
@@ -53,11 +48,14 @@ def meter_type(path):
 
 
 def safe_name(path, source):
+    # One flat file name from the photo's folders, e.g. 5-dial/C-More/IMG_0752.HEIC ->
+    # 5-dial__C-More__IMG_0752.jpg; characters other than letters, digits, _ . - become _
     rel = path.relative_to(source).with_suffix("")
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", "__".join(rel.parts)) + ".jpg"
 
 
 def load_upright(path):
+    # Open the photo upright (exif_transpose) and shrink it; HEIC needs pillow-heif
     if path.suffix.lower() == ".heic":
         import pillow_heif
         pillow_heif.register_heif_opener()
@@ -74,6 +72,7 @@ def read_truth(xlsx_paths):
     truth = {}
     for xp in xlsx_paths:
         wb = openpyxl.load_workbook(xp, read_only=True, data_only=True)
+        # Each spreadsheet row: photo name, ?, five dial digits (columns 3-7), final reading (column 8)
         for ws in wb.worksheets:
             for row in ws.iter_rows(min_row=2, values_only=True):
                 if not row or not row[0] or len(row) < 8:
@@ -85,10 +84,12 @@ def read_truth(xlsx_paths):
     return truth
 
 
+# The correct digits for one photo from the spreadsheet, or None if unknown or inconsistent
 def truth_for(stem, n_dials, truth):
     if stem not in truth:
         return None
     digits, final = truth[stem]
+    # a 4-dial meter uses only the last 4 of the 5 digit columns
     mine = [int(d) for d in digits[-n_dials:]]
     # keep only rows whose digits agree with their own final reading
     return mine if int("".join(map(str, mine))) == final else None
@@ -96,6 +97,8 @@ def truth_for(stem, n_dials, truth):
 
 def read_dial(crop, ccw, hub_centre):
     """Returns (pivot_xy, radius, unified_cw_angle or None) in crop pixels."""
+    # Same steps as reading_main._run_dial: resize to CROP_SIZE wide, fit the circle,
+    # optionally move to the hub, find the needle. Then scale back to crop pixels.
     h, w = crop.shape[:2]
     scale = rd.CROP_SIZE / w
     img = cv2.resize(crop, (rd.CROP_SIZE, max(1, round(h * scale))),
@@ -114,6 +117,8 @@ def read_dial(crop, ccw, hub_centre):
 def truth_angles(digits_lr):
     """Needle angles (unified CW, right -> left) implied by the correct digits.
     Each needle sits past its digit by the fraction the dial below it has turned."""
+    # Work from the 1,000 dial (rightmost) to the left: each needle is past its digit
+    # by a tenth of the value of the dial to its right
     angles, below = [], 0.5  # 1,000 dial: assume mid-digit
     for d in reversed(digits_lr):
         value = d + below
@@ -122,15 +127,18 @@ def truth_angles(digits_lr):
     return angles
 
 
+# ── Starting annotations with the older OpenCV reader ──
 def prelabel(img_bgr, meter, truth=None):
     lay = LAYOUTS[meter]
     h, w = img_bgr.shape[:2]
+    # Find and order the dials the same way detection_local.d_main does
     result = det._load_model().predict(source=img_bgr, conf=det.CONFIDENCE, verbose=False)[0]
     boxes = det._build_boxes(result, w, h)
     rows = det._cluster_rows(boxes)
     selected = det._select_meter_dials(rows, lay["dials"])
 
     dials, geo = [], []
+    # One entry per dial found; the selected ones are reading dials, the rest test dials
     for b in boxes:
         order = next((i for i, s in enumerate(selected) if s is b), None)
         dials.append({"box": [b["x1"], b["y1"], b["x2"], b["y2"]],
@@ -143,11 +151,13 @@ def prelabel(img_bgr, meter, truth=None):
         ccw = (i % 2 == 1) != lay["first_ccw"]
         with contextlib.redirect_stdout(io.StringIO()):
             pivot, r, ang = read_dial(img_bgr[y1:y2, x1:x2], ccw, lay["hub_centre"])
+        # the reader found no circle: use the box centre and a typical radius
         if pivot is None:
             pivot, r = ((x2 - x1) / 2, (y2 - y1) / 2), (x2 - x1) / 2.4
         d["pivot"] = [x1 + pivot[0], y1 + pivot[1]]
         geo.append((d, r, ccw, ang))
 
+    # Make neighbouring dials agree, then turn the angles into digits
     angles = [g[3] for g in geo]
     resolved = rd._resolve_dials(angles) if geo else []
     digits = rd._digits_from_angles(resolved) if geo else []
@@ -158,6 +168,7 @@ def prelabel(img_bgr, meter, truth=None):
         for i, (got, want) in enumerate(zip(resolved, truth_angles(truth))):
             if rd._circular_diff_deg(got, want) > 18.0:
                 resolved[i], sources[i] = want, "truth"
+    # Turn each final angle back into a tip point on the photo, TIP_FRAC of the radius from the pivot
     for (d, r, ccw, raw), ang, digit, src in zip(geo, resolved, digits, sources):
         d["guess"] = src
         rel = (360.0 - ang) % 360.0 if ccw else ang
@@ -172,9 +183,11 @@ def prelabel_model(img_bgr, meter=None):
     """Starting annotations from the keypoint model (reading_pose), which is much
     closer than the OpenCV reader, so there is less to correct. meter None = let
     the model work it out. Returns (meter, dials, digits left -> right)."""
+    # ── Starting annotations with the keypoint model (used when it is available) ──
     import reading_pose as rp
     meter, reading, found, tilt = rp.find_dials(img_bgr, meter)
     digits, _ = rp.digits_of(rp.needle_angles(reading, meter, tilt)) if reading else ([], 0)
+    # id(d) = a unique number for each dict, used here to look up its place in the reading order
     order = {id(d): i for i, d in enumerate(reading)}
     dials = []
     for d in found:
@@ -197,12 +210,14 @@ def add_photo(image_bgr, name, source, meter, out):
     meter "4-dial"/"5-dial", or None to let the model decide. Uses the keypoint
     model; without it (no ultralytics 8.4 or no models/dial_pose.pt) the older
     OpenCV reader, which needs the meter type (4-dial when not given)."""
+    # ── Adding one photo (used by annotate.py's Add photos button) ──
     h, w = image_bgr.shape[:2]
     scale = MAX_SIDE / max(h, w)
     if scale < 1:
         image_bgr = cv2.resize(image_bgr, (round(w * scale), round(h * scale)), interpolation=cv2.INTER_AREA)
     (out / "images").mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(out / "images" / name), image_bgr, [cv2.IMWRITE_JPEG_QUALITY, 92])
+    # Try the keypoint model first; fall back to the OpenCV reader if it can't be used
     try:
         meter, dials, pred = prelabel_model(image_bgr, meter)
     except Exception as exc:  # model missing or ultralytics too old
@@ -223,6 +238,8 @@ def main():
     ap.add_argument("--truth", type=Path, nargs="*", default=[])
     args = ap.parse_args()
 
+    # Save annotations.json without losing what the annotator changed meanwhile:
+    # only photos not already on disk are added, and the file is swapped in whole
     def write(new):
         # merge into what is on disk, so corrections made meanwhile are kept
         on_disk = json.loads(ann_path.read_text()) if ann_path.exists() else {}
@@ -236,11 +253,13 @@ def main():
     ann = json.loads(ann_path.read_text()) if ann_path.exists() else {}
     truth = read_truth(args.truth) if args.truth else {}
 
+    # Every photo under SOURCE (rglob = all subfolders), except ones already in OUT
     photos = sorted(p for p in args.source.rglob("*")
                     if p.suffix.lower() in EXTS and args.out not in p.parents)
     stems = Counter(p.stem for p in photos)
     print(f"{len(photos)} photos, {len(ann)} already done, {len(truth)} spreadsheet rows")
     stats = {"done": 0, "skipped": 0, "truth": 0, "match": 0}
+    # ── For each photo: copy it, find and read its dials, store the result ──
     for k, path in enumerate(photos, 1):
         name = safe_name(path, args.source)
         meter = meter_type(path)
@@ -263,6 +282,7 @@ def main():
         if t:
             stats["truth"] += 1
             stats["match"] += pred == t
+        # save every 10 photos, so a crash loses little work
         if k % 10 == 0 or k == len(photos):
             write(ann)
             print(f"  {k}/{len(photos)}  {name}  pred={''.join(map(str, pred))}"

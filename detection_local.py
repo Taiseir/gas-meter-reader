@@ -1,8 +1,4 @@
-"""
-detection_local.py - dial detection using our own YOLO model, on this machine.
-
-Finds the meter dials with a local YOLO model. No API key, no internet.
-"""
+"""detection_local.py - find the meter dials with our own YOLO model, offline."""
 
 import math
 import os
@@ -10,20 +6,23 @@ from pathlib import Path
 
 import cv2
 
+# Where the YOLO model file is: models/best.pt in this project, unless the
+# GM_MODEL_PATH environment variable points somewhere else.
 _HERE = Path(__file__).resolve().parent
-_BUNDLED = _HERE / "models" / "best.pt"
-DEFAULT_MODEL_PATH = _BUNDLED if _BUNDLED.exists() else (
-    Path.home() / "runs" / "detect" / "gm" / "v1" / "weights" / "best.pt")
-MODEL_PATH = Path(os.environ.get("GM_MODEL_PATH", DEFAULT_MODEL_PATH))
+MODEL_PATH = Path(os.environ.get("GM_MODEL_PATH", _HERE / "models" / "best.pt"))
 
+# CONFIDENCE: YOLO's boxes below this score (0-1) are ignored as probably not a dial.
+# BOX_PAD: each box is made 3% bigger on every side so the dial's edge isn't cut off.
 CONFIDENCE = 0.40
 BOX_PAD = 0.03
 
 DEBUG_DIR = Path(__file__).resolve().parent / "debug_detection"
 
+# The model is loaded on first use and then kept here (loading takes a few seconds)
 _model = None
 
 
+# Save a picture into debug_detection/ so you can look at what the detector did
 def _save_debug(name, img):
     DEBUG_DIR.mkdir(exist_ok=True)
     path = DEBUG_DIR / name
@@ -32,21 +31,26 @@ def _save_debug(name, img):
 
 
 def _load_model():
+    # "global" lets this function change the module-level _model variable
     global _model
     if _model is None:
         if not MODEL_PATH.exists():
             raise FileNotFoundError(
                 f"No model at {MODEL_PATH}. Set GM_MODEL_PATH to an existing best.pt."
             )
+        # imported here, not at the top: ultralytics is slow to import
         from ultralytics import YOLO
         print(f"      Loading model: {MODEL_PATH}")
         _model = YOLO(str(MODEL_PATH))
     return _model
 
 
+# Turn YOLO's raw boxes into dicts. Each box is made square (dials are round),
+# a little bigger (pad), and kept inside the photo.
 def _build_boxes(result, img_w, img_h, pad=BOX_PAD):
     boxes = []
     for b in result.boxes:
+        # xyxy = the box's corners (x1, y1) top-left and (x2, y2) bottom-right, in pixels
         x1, y1, x2, y2 = (float(v) for v in b.xyxy[0].tolist())
         conf = float(b.conf[0])
         cx, cy = (x1 + x2) / 2.0, (y1 + y2) / 2.0
@@ -76,6 +80,8 @@ def group_rows(pts, mult=ROW_GAP):
     a bottom-row dial into the top row. Instead: group by distance from the
     row's mean height, take the slope of the top row, level the photo by that
     slope and group again."""
+    # chain(ys): go through the dials from top to bottom; a dial joins the current
+    # row if it is close enough to the row's average height, else it starts a new row.
     def chain(ys):
         rows = []
         for i in sorted(range(len(pts)), key=lambda i: ys[i]):
@@ -91,13 +97,16 @@ def group_rows(pts, mult=ROW_GAP):
 
     if not pts:
         return []
+    # First pass on the plain heights, then a second pass on heights corrected for the tilt
     ys = [p[1] for p in pts]
     rows = chain(ys)
     slope = _slope([pts[i] for i in rows[0]])
     if slope:
+        # "Level" the photo: subtract how much the top row's line rises or falls at each x
         x0 = sum(p[0] for p in pts) / len(pts)
         ys = [p[1] - slope * (p[0] - x0) for p in pts]
         rows = chain(ys)
+    # top row first: sort the rows by their average (levelled) height
     return sorted(rows, key=lambda r: sum(ys[i] for i in r) / len(r))
 
 
@@ -105,6 +114,8 @@ def _slope(row):
     """Least-squares slope (dy/dx) of dial centres [(cx, cy, ...)]; 0 when it
     can't be told or is steeper than MAX_ROW_TILT."""
     if len(row) < 2:
+        # A straight line fitted through the dial centres (least squares):
+        # slope = sum((x - mean x)(y - mean y)) / sum((x - mean x)^2)
         return 0.0
     mx = sum(p[0] for p in row) / len(row)
     my = sum(p[1] for p in row) / len(row)
@@ -116,27 +127,26 @@ def _slope(row):
 
 
 def _cluster_rows(boxes, height_multiplier=ROW_GAP):
+    # (centre x, centre y, height) for each box, grouped into rows, each row sorted left -> right
     pts = [((b["x1"] + b["x2"]) / 2, (b["y1"] + b["y2"]) / 2, b["y2"] - b["y1"]) for b in boxes]
     rows = [[boxes[i] for i in r] for r in group_rows(pts, height_multiplier)]
     return [sorted(row, key=lambda b: (b["x1"] + b["x2"]) / 2) for row in rows]
 
 
 def _select_meter_dials(rows, expected_gauges):
-    # Reading dials are the top row, returned right -> left (1,000 place first),
-    # the order reading_main expects. On a 5-dial meter the 10,000,000 dial sits
-    # bottom-left, so extra dials come from the bottom row, left first. The rest
-    # of the bottom row holds test dials ("half foot", "five feet") that are not
-    # part of the reading.
     if not rows:
         return []
+    # Top row, right to left: the 1,000 dial (top right) comes first
     selected = sorted(rows[0], key=lambda b: (b["x1"] + b["x2"]) / 2, reverse=True)
     if len(rows) > 1 and len(selected) < expected_gauges:
+        # 5-dial meter: the extra dial is the leftmost one in the bottom row
         bottom_row = sorted(rows[1], key=lambda b: (b["x1"] + b["x2"]) / 2)
         selected.extend(bottom_row[:expected_gauges - len(selected)])
     return selected
 
 
 def _save_debug_image(image, boxes, selected):
+    # Grey boxes: everything YOLO found. Green boxes with D1, D2...: the dials used for the reading.
     vis = image.copy()
     for b in boxes:
         cv2.rectangle(vis, (b["x1"], b["y1"]), (b["x2"], b["y2"]), (160, 160, 160), 1)
@@ -148,24 +158,30 @@ def _save_debug_image(image, boxes, selected):
     print(f"      Saved: {out}")
 
 
+# ── The detector, start to finish ─────────────────────────────────────────────
+# Returns a list of cropped dial images: D1 (1,000 place) first.
 def d_main(image_path, expected_gauges=5, debug=False):
     from image_io import load_image
     image = load_image(image_path)  # JPG, PNG or HEIC, upright
     h, w = image.shape[:2]
     print(f"      Image: {image_path}  ({w}x{h})")
 
+    # Step 1: run YOLO on the whole photo. [0] = the result for our one image.
     model = _load_model()
     result = model.predict(source=image, conf=CONFIDENCE, verbose=False)[0]
 
+    # Step 2: tidy the boxes
     boxes = _build_boxes(result, w, h)
     print(f"      Detected {len(boxes)} dial(s) at conf >= {CONFIDENCE}")
     if not boxes:
         print("      Nothing found. Try lowering CONFIDENCE.")
         return []
 
+    # Step 3: sort the boxes into rows (top row = the reading dials)
     rows = _cluster_rows(boxes)
     print(f"      Clustered into {len(rows)} row(s): {[len(r) for r in rows]}")
 
+    # Step 4: pick the reading dials in reading order
     selected = _select_meter_dials(rows, expected_gauges)
     print(f"\n      Selected {len(selected)} dial(s) (top row right -> left, then bottom-left):")
     for i, b in enumerate(selected):
@@ -179,6 +195,8 @@ def d_main(image_path, expected_gauges=5, debug=False):
     if debug:
         _save_debug_image(image, boxes, selected)
 
+    # Step 5: cut each dial out of the photo. image[y1:y2, x1:x2] is a slice of the
+    # pixel array: rows first (y), then columns (x).
     cropped = []
     for i, b in enumerate(selected):
         crop = image[b["y1"]:b["y2"], b["x1"]:b["x2"]]
@@ -194,6 +212,8 @@ def d_main(image_path, expected_gauges=5, debug=False):
     return cropped
 
 
+# Run this file on its own to test the detector on one photo:
+#   python detection_local.py photo.jpg 5
 if __name__ == "__main__":
     import sys
     if len(sys.argv) < 2:

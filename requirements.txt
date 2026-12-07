@@ -1,5 +1,9 @@
+# Install with: pip install -r requirements.txt
+# (on the Pi, inside a venv made with --system-site-packages, for picamera2)
 opencv-python
 numpy
 ultralytics>=8.4   # YOLO26 (models/dial_pose*.pt) needs 8.4+
 pillow-heif        # iPhone HEIC photos (image_io.py)
-openpyxl           # --by-folder: readings.xlsx (excel_report.py)
+
+# training/ only: prelabel.py reads the correct readings from the Excel spreadsheet
+openpyxl

@@ -1,20 +1,10 @@
 """
-training/check_annotations.py - look for likely mistakes in the annotations
-before training.
+training/check_annotations.py - look for likely mistakes in the annotations before training.
 
 usage: python training/check_annotations.py DATASET [--sheet OUT.jpg]
 
-For every checked photo it checks:
-  - number of reading dials matches the meter type (4 or 5),
-  - the reading from the dots matches the spreadsheet (where known),
-  - neighbouring dials agree: a needle should sit past its number by about a
-    tenth of what the dial to its right shows; a big miss means a dot or the
-    ring on one of the two dials is off,
-  - photos of the same meter taken together read (almost) the same,
-  - the dots make sense: tip inside the ring, blue dot near the ring centre,
-    ring about the size of the box, ring hand-turned or squashed a lot.
-Also lists photos still to check. With --sheet, saves a picture of every
-flagged dial (zoomed, with dots and ring) to look through.
+Checks dial counts, readings against the spreadsheet, neighbouring dials and
+the dots. --sheet saves a picture of every flagged dial.
 """
 import argparse
 import math
@@ -34,6 +24,7 @@ GROUP_GAP = 12         # photos whose IMG numbers are this close, same place and
 GROUP_TOL = 2          # a reading may differ from its visit's median by this many units
 
 
+# The number in an iPhone file name, e.g. ...IMG_0765.jpg -> 765 (photos taken in a row have close numbers)
 def img_no(name):
     m = re.search(r"(\d+)\.jpg$", name)
     return int(m.group(1)) if m else None
@@ -43,6 +34,7 @@ def values(e):
     """Needle values (0-10) of the reading dials, right -> left (None if hidden)."""
     tilt = photo_tilt(e)
     dials = sorted((d for d in e["dials"] if d["cls"] == "reading"), key=lambda d: d["order"])
+    # angle / 36 = the needle's value in digits, e.g. 266 degrees -> 7.39
     return dials, [None if d.get("hidden") or not d.get("tip") else
                    unified_angle(dial_centre(d), d["tip"], d["order"], e["meter"],
                                  tilt + d.get("turn", 0.0), ring_squash(d)) / 36.0 for d in dials]
@@ -50,6 +42,7 @@ def values(e):
 
 def check_photo(e):
     """[(dial index or None, message)] for one checked photo."""
+    # Check 1: the right number of reading dials. Check 2: the dots give the spreadsheet's reading.
     out = []
     need = 5 if e["meter"] == "5-dial" else 4
     dials, vals = values(e)
@@ -59,6 +52,8 @@ def check_photo(e):
     sheet = e.get("truth")
     if sheet and dots and list(sheet) != list(dots):
         out.append((None, f"dots read {''.join(map(str, dots))}, spreadsheet {''.join(map(str, sheet))}"))
+    # Check 3, dial by dial: each needle must sit where the dial to its right says.
+    # (If the dial to the right shows 7.5, this one should be 0.75 past a digit.)
     below = None
     for i, (d, v) in enumerate(zip(dials, vals)):
         if v is None:
@@ -66,13 +61,16 @@ def check_photo(e):
             continue
         if below is not None:
             want = below / 10.0
+            # r = how far off, in digits, after removing whole digits
             r = (v - want) - round(v - want)
             if abs(r) > CHAIN_TOL:
                 out.append((i, f"D{i + 1} needle {v:.2f} is {abs(r):.2f} of a digit from where D{i} "
                                f"({below:.2f}) puts it; a dot or ring on D{i + 1} or D{i} is off"))
+            # the value this dial really shows, for the next dial's check
             below = round(v - want) % 10 + want
         else:
             below = v
+        # Check 4: do this dial's dots and ring make sense?
         x1, y1, x2, y2 = d["box"]
         side = max(x2 - x1, y2 - y1)
         c = dial_centre(d)
@@ -97,6 +95,7 @@ def check_photo(e):
 
 def visit_outliers(ann):
     """Photos whose reading is far from the other photos of the same visit."""
+    # Check 5: group photos by location and meter, with the reading their dots give
     groups = defaultdict(list)
     for name, e in ann.items():
         if e.get("status") != "checked":
@@ -104,9 +103,6 @@ def visit_outliers(ann):
         dots = digits_from_annotation(e)
         if dots:
             groups[(location(e), e["meter"])].append((img_no(name), name, int("".join(map(str, dots)))))
-    # A folder can hold several meters or visits, so only compare a photo with
-    # its closest photos (by IMG number) when those agree with each other, and
-    # only flag a small difference: a different meter reads completely differently.
     out = {}
     for items in groups.values():
         items = [it for it in items if it[0] is not None]
@@ -122,6 +118,8 @@ def visit_outliers(ann):
     return out
 
 
+# A 300x300 close-up of one dial, with its ring, dots and the message above it.
+# M is a 2x3 "affine" matrix: it scales and shifts the photo so the dial fills the tile.
 def draw(img, e, d, msg):
     x1, y1, x2, y2 = d["box"]
     side = max(x2 - x1, y2 - y1) * 1.5
@@ -138,6 +136,7 @@ def draw(img, e, d, msg):
         cv2.line(t, P(d["pivot"]), P(d["tip"]), (200, 60, 255), 2)
         cv2.circle(t, P(d["pivot"]), 5, (255, 215, 63), -1)
         cv2.circle(t, P(d["tip"]), 5, (77, 77, 255), -1)
+    # 360 px tall: 60 px of text on top, then the close-up
     tile = np.zeros((360, 300, 3), np.uint8)
     tile[60:] = t
     for k, line in enumerate([msg[i:i + 40] for i in range(0, min(len(msg), 120), 40)]):
@@ -152,6 +151,7 @@ def main():
     args = ap.parse_args()
     ann = load_annotations(args.dataset)
 
+    # How many photos have each status (auto / checked)
     status = defaultdict(int)
     for e in ann.values():
         status[e.get("status", "auto")] += 1
@@ -165,6 +165,7 @@ def main():
     outliers = visit_outliers(ann)
     flagged, tiles = 0, []
     print("\nPossible mistakes (checked photos):")
+    # Run every check on every checked photo and print what looks wrong
     for name, e in sorted(ann.items()):
         if e.get("status") != "checked":
             continue
@@ -182,10 +183,12 @@ def main():
             img = cv2.imread(str(args.dataset / "images" / name))
             dials = sorted((d for d in e["dials"] if d["cls"] == "reading"), key=lambda d: d["order"])
             for i, msg in issues:
+                # a "puts it" message is about two dials (this one and the one to its right): show both
                 for k in ([i] if i is not None else []) + ([i - 1] if i and "puts it" in msg else []):
                     tiles.append(draw(img, e, dials[k], f"{img_no(name)} D{k + 1}: {msg}"))
     print(f"\n{flagged} of {status['checked']} checked photos flagged.")
     if args.sheet and tiles:
+        # Lay the close-ups out in a grid, 6 per row (padding the last row with black tiles)
         cols = 6
         tiles += [np.zeros_like(tiles[0])] * (-len(tiles) % cols)
         sheet = np.vstack([np.hstack(tiles[r:r + cols]) for r in range(0, len(tiles), cols)])

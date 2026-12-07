@@ -3,13 +3,8 @@ training/annotate.py - check and correct the dial annotations in your browser.
 
 usage: python training/annotate.py DATASET [--port 8765]
 
-DATASET is the folder prelabel.py made (it holds images/ and annotations.json),
-or a new folder to start a dataset in. Opens http://127.0.0.1:8765 in your
-browser. Everything stays on this computer: "Add photos" copies a folder of
-photos (or single photos) from the browser into DATASET/images/ and marks their
-dials with the keypoint model, ready to check. Each change is saved to
-annotations.json straight away. Stop with Ctrl-C.
-Don't run prelabel.py on the same folder at the same time.
+DATASET holds images/ and annotations.json (or is a new folder). Changes are
+saved straight away and stay on this computer. Stop with Ctrl-C.
 """
 import argparse
 import json
@@ -30,6 +25,8 @@ PHOTO_EXTS = {".jpg", ".jpeg", ".png", ".heic", ".heif"}
 METER_FOLDERS = {"4-dial", "5-dial"}
 
 
+# Split a path from the browser into folder names; "", "." and ".." are dropped
+# so a path can't point outside the dataset folder
 def _parts(rel):
     return [p for p in re.split(r"[\\/]+", rel) if p not in ("", ".", "..")]
 
@@ -38,6 +35,7 @@ def upload_name(rel):
     """File name in images/ for an added photo, from its path inside the chosen
     folder (the same naming as prelabel.safe_name)."""
     parts = _parts(rel)
+    # e.g. "5-dial/C-More/IMG_0752.HEIC" -> "5-dial__C-More__IMG_0752.jpg"; odd characters become _
     stem = "__".join(parts[:-1] + [Path(parts[-1]).stem]) if parts else "photo"
     return re.sub(r"[^A-Za-z0-9_.-]+", "_", stem) + ".jpg"
 
@@ -45,6 +43,7 @@ def upload_name(rel):
 def add_upload(dataset, rel, data, meter):
     """Add one photo sent from the browser. Returns (name, entry), or (name, None)
     if a photo with that name is already in the dataset."""
+    # prelabel.py and image_io.py are imported only when a photo is added (they load the models)
     for p in (str(ROOT), str(ROOT / "training")):
         if p not in sys.path:
             sys.path.insert(0, p)
@@ -54,8 +53,10 @@ def add_upload(dataset, rel, data, meter):
     with LOCK:
         if name in json.loads((dataset / "annotations.json").read_text()):
             return name, None
+    # Meter type: the one picked on the page, else a 4-dial/5-dial folder in the path, else the model's guess
     if meter not in METER_FOLDERS:  # auto: a "4-dial"/"5-dial" folder says it, else the model decides
         meter = next((p.lower() for p in _parts(rel) if p.lower() in METER_FOLDERS), None)
+    # image_io.load_image wants a file, so write the uploaded bytes to a temporary one first
     fd, tmp = tempfile.mkstemp(suffix=Path(rel).suffix.lower())
     try:
         with os.fdopen(fd, "wb") as f:
@@ -63,11 +64,13 @@ def add_upload(dataset, rel, data, meter):
         img = image_io.load_image(tmp)
     finally:
         os.remove(tmp)
+    # Copy the photo into images/ and make its starting annotation (one photo at a time through the model)
     with MODEL_LOCK:
         entry = add_photo(img, name, "/".join(_parts(rel)), meter, dataset)
     return name, entry
 
 
+# ── The web server ───────────────────────────────────────────────────────────
 def make_handler(dataset):
     ann_path = dataset / "annotations.json"
     images = dataset / "images"
@@ -76,14 +79,17 @@ def make_handler(dataset):
         return json.loads(ann_path.read_text())
 
     def save(ann):
+        # Write to a temporary file, then swap it in: a crash mid-write can't leave a half-written file
         tmp = ann_path.with_suffix(".tmp")
         tmp.write_text(json.dumps(ann, indent=1))
         os.replace(tmp, ann_path)
 
     class Handler(BaseHTTPRequestHandler):
+        # don't print a line for every request
         def log_message(self, *args):
             pass
 
+        # Send one answer: status code (200 = OK, 404 = not found...), headers, then the data
         def _send(self, body, ctype="application/json", code=200):
             data = body if isinstance(body, bytes) else body.encode("utf-8")
             self.send_response(code)
@@ -93,6 +99,7 @@ def make_handler(dataset):
             self.end_headers()
             self.wfile.write(data)
 
+        # GET = the browser asks for something
         def do_GET(self):
             url = urlparse(self.path)
             if url.path == "/":
@@ -108,17 +115,20 @@ def make_handler(dataset):
                 with LOCK:
                     return self._send(json.dumps(load()[name]))
             if url.path.startswith("/img/"):
+                # Path(...).name keeps only the file name, so "/img/../../secret" can't reach other folders
                 f = images / Path(unquote(url.path[5:])).name
                 if f.is_file():
                     return self._send(f.read_bytes(), "image/jpeg")
             self._send("not found", "text/plain", 404)
 
+        # POST = the browser sends something (a new photo or a corrected annotation)
         def do_POST(self):
             url = urlparse(self.path)
             # only this page may change the dataset, not some other website open in the browser
             origin = self.headers.get("Origin")
             if origin and urlparse(origin).hostname not in ("127.0.0.1", "localhost"):
                 return self._send("forbidden", "text/plain", 403)
+            # Add a photo: the photo's bytes are the request's body
             if url.path == "/api/add":
                 q = parse_qs(url.query)
                 rel, meter = q.get("path", [""])[0], q.get("meter", ["auto"])[0]
@@ -141,6 +151,7 @@ def make_handler(dataset):
                 print(f"Added {rel} ({entry['meter']}, model reads {''.join(map(str, entry['pred'])) or '-'})")
                 return self._send(json.dumps({"row": {"name": name, "meter": entry["meter"],
                                                       "status": "auto", "truth": None}}))
+            # Save a corrected annotation: the body is the photo's entry as JSON
             if url.path != "/api/ann":
                 return self._send("not found", "text/plain", 404)
             name = parse_qs(url.query)["name"][0]
@@ -156,6 +167,7 @@ def make_handler(dataset):
     return Handler
 
 
+# ── The page ─────────────────────────────────────────────────────────────────
 PAGE = r"""<!doctype html>
 <html><head><meta charset="utf-8"><title>Dial annotator</title>
 <style>
@@ -618,6 +630,7 @@ async function addPhotos(files) {
 """
 
 
+# ── Command line ─────────────────────────────────────────────────────────────
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("dataset", type=Path)
@@ -625,10 +638,12 @@ def main():
     ap.add_argument("--no-browser", action="store_true")
     args = ap.parse_args()
     ann_path = args.dataset / "annotations.json"
+    # A new folder: start an empty dataset in it
     if not ann_path.exists():
         (args.dataset / "images").mkdir(parents=True, exist_ok=True)
         ann_path.write_text("{}")
         print(f"Started a new dataset in {args.dataset.resolve()}: add photos with Add photos on the page.")
+    # Start the server; serve_forever() answers requests until Ctrl-C
     server = ThreadingHTTPServer(("127.0.0.1", args.port), make_handler(args.dataset))
     url = f"http://127.0.0.1:{args.port}"
     print(f"Annotator running at {url}  (Ctrl-C to stop)")

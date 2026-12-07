@@ -1,31 +1,4 @@
-"""
-reading_main.py - standalone OpenCV needle reader
-
-Recovered from the Spring 2026 PDF export on 2026-10-27.
-Indentation and line breaks were rebuilt from the printout; logic is unchanged.
-"""
-
-"""
-reading_main.py - Gas Meter Dial Reader
-=======================================
-Reads cropped analog gas meter dials ordered RIGHT -> LEFT.
-
-
-Key idea
---------
-Use only the middle annulus of the dial for angle reading so printed digits
-and outer rim text do not dominate the result.
-
-
-Methods used per dial
----------------------
-1. Ray-strip continuity scorer
-2. Contour direction estimator
-3. Constrained Hough-line estimator
-
-
-Then combine the angle candidates with a confidence score.
-"""
+"""reading_main.py - the old OpenCV reader: finds the needle on each cropped dial and turns it into a digit."""
 
 from pathlib import Path
 
@@ -44,6 +17,7 @@ def _save_debug(name, img):
 
 # ── Tuning ─────────────────────────────────────────────────────────────────────
 
+# ZERO_ANGLE: where the digit 0 is, in degrees clockwise from straight up
 ZERO_ANGLE = 0.0
 
 # Dial agreement: costs are in fractions of a digit
@@ -65,6 +39,7 @@ HOUGH_PARAM2_LIST = (40, 30, 20)
 HUB_SEARCH_FRAC = 0.40
 HUB_MIN_RADIUS_FRAC = 0.08
 
+# Mask sizes are fractions of the dial's radius r, so they work for any dial size
 # Full dark mask
 FULL_OUTER_MASK_FRAC = 0.86
 FULL_INNER_MASK_FRAC = 0.28
@@ -87,6 +62,7 @@ LINE_MAX_GAP = 6
 
 # ── Geometry helpers ───────────────────────────────────────────────────────────
 
+# HoughCircles may return several circles: average their centres and radii
 def _avg_circles(circles, n):
     avg_x = sum(circles[0][i][0] for i in range(n)) / n
     avg_y = sum(circles[0][i][1] for i in range(n)) / n
@@ -102,6 +78,8 @@ def _point_angle(cx, cy, px, py):
      180° = down
      270° = left
    """
+    # atan2(dx, -dy): angle measured clockwise from "up" (image y grows downwards,
+    # hence -dy). The + 360 and % 360 keep the result between 0 and 360.
     dx = px - cx
     dy = py - cy
     return (math.degrees(math.atan2(dx, -dy)) + 360.0) % 360.0
@@ -109,14 +87,18 @@ def _point_angle(cx, cy, px, py):
 def _relative_angle(abs_ang):
     return (abs_ang - ZERO_ANGLE) % 360.0
 
+# Neighbouring dials turn opposite ways. A counter-clockwise dial's angle is
+# mirrored so every dial can be read as if it turned clockwise.
 def _to_unified_cw(rel_ang, counter_clockwise):
     if counter_clockwise:
         return (360.0 - rel_ang) % 360.0
     return rel_ang
 
+# 10 digits around the dial = 36 degrees each: 0-36 is 0, 36-72 is 1, ...
 def _digit_from_angle(rel_ang):
     return int(rel_ang // 36.0) % 10
 
+# Draw the 0-9 tick marks and labels on a debug picture
 def _draw_ticks(img, cx, cy, r):
     for i in range(10):
         a = math.radians((ZERO_ANGLE + i * 36.0) % 360.0)
@@ -127,13 +109,12 @@ def _draw_ticks(img, cx, cy, r):
         cv2.line(img, inner, outer, (0, 200, 0), 2)
         cv2.putText(img, str(i), label, cv2.FONT_HERSHEY_SIMPLEX, 0.65, (0, 200, 0), 2, cv2.LINE_AA, )
 
-    # ── Rule 4 ─────────────────────────────────────────────────────────────────────
-
-    # ── Dial agreement ─────────────────────────────────────────────────────────────
+# ── Dial agreement ─────────────────────────────────────────────────────────────
 
 def _dial_options(angle):
     """(unified angle, cost) choices for one dial: the angle as read, or turned
    180° (pointer tail mistaken for the tip). An unread dial may take any angle."""
+    # Unread dial: try every angle (every 2 degrees), at no cost
     if angle is None:
         return [(float(a), UNREAD_COST) for a in np.arange(0.0, 360.0, 2.0)]
     return [(angle, 0.0), ((angle + 180.0) % 360.0, FLIP_COST)]
@@ -141,8 +122,10 @@ def _dial_options(angle):
 def _pair_cost(lower_ang, upper_ang):
     """How far the upper dial's position between digits is from what the lower
    dial (one place to the right) says it must be, in fractions of a digit."""
+    # e.g. the dial to the right shows 7.5 -> this dial should be 0.75 of the way to its next digit
     expected = (lower_ang / 36.0) / 10.0
     actual = (upper_ang / 36.0) % 1.0
+    # the shortest distance around the circle, so 0.95 and 0.05 are only 0.1 apart
     return abs((actual - expected + 0.5) % 1.0 - 0.5)
 
 def _resolve_dials(angles):
@@ -167,6 +150,7 @@ def _resolve_dials(angles):
         cost = new_cost
         back.append(links)
 
+    # Start from the cheapest option for the last dial and follow the links back
     k = int(np.argmin(cost))
     chosen = [options[-1][k][0]]
     for i in range(len(options) - 1, 0, -1):
@@ -177,6 +161,7 @@ def _resolve_dials(angles):
 def _digits_from_angles(angles):
     """Digits right -> left. Each dial's digit is rounded using the dial to its
    right, so a needle sitting right on a digit is read correctly."""
+    # a / 36 = the needle's position in digits, e.g. 266 degrees -> 7.39
     values = [a / 36.0 for a in angles]
     digits = [int(values[0]) % 10]
     below = values[0]  # the dial to the right, as already decided (digit + its own fraction)
@@ -187,18 +172,22 @@ def _digits_from_angles(angles):
         below = digits[-1] + below / 10.0
     return digits
 
-    # ── Circle detection ───────────────────────────────────────────────────────────
+# ── Circle detection ───────────────────────────────────────────────────────────
 
 def _calibrate(img_arr):
+    # ── Step 2: find the dial's circle ──
+    # img_arr.shape is (height, width, colour channels)
     h, w = img_arr.shape[:2]
     if h < 60 or w < 60:
         print(f"        ⚠️ Crop too small ({w}×{h}) - skipping.")
         return None
 
+    # Grey and slightly blurred: fewer false edges for the circle finder
     gray = cv2.cvtColor(img_arr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
 
     circles = None
+    # Look for circles 28-55% of the crop's size, from strict to less strict
     for param2 in HOUGH_PARAM2_LIST:
         circles = cv2.HoughCircles(blur, cv2.HOUGH_GRADIENT, dp=HOUGH_DP, minDist=min(h, w) // 2, param1=HOUGH_PARAM1, param2=param2, minRadius=int(0.28 * min(h, w)), maxRadius=int(0.55 * min(h, w)), )
         if circles is not None:
@@ -218,6 +207,7 @@ def _hub_centre(img_arr, cx, cy, r):
    is the thickest dark region near the middle, so the peak of the distance
    transform of the dark pixels lands on its centre.
    """
+    # Only look near the fitted centre; Otsu's method picks the dark/light threshold
     gray = cv2.cvtColor(img_arr, cv2.COLOR_BGR2GRAY)
     blur = cv2.GaussianBlur(gray, (7, 7), 0)
 
@@ -226,6 +216,8 @@ def _hub_centre(img_arr, cx, cy, r):
     thr, _ = cv2.threshold(blur[search > 0].reshape(-1, 1), 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
 
     dark = np.where((blur < thr) & (search > 0), 255, 0).astype(np.uint8)
+    # Distance transform: each dark pixel gets its distance to the nearest light pixel,
+    # so the highest value is in the middle of the thickest dark blob (the hub).
     dist = cv2.distanceTransform(dark, cv2.DIST_L2, 5)
     _, max_val, _, (hx, hy) = cv2.minMaxLoc(dist)
 
@@ -233,21 +225,26 @@ def _hub_centre(img_arr, cx, cy, r):
         return cx, cy
     return int(hx), int(hy)
 
-    # ── Masks ──────────────────────────────────────────────────────────────────────
+# ── Masks ──────────────────────────────────────────────────────────────────────
 
 def _make_full_dark_mask(gray, cx, cy, r):
+    # ── Step 3: keep only the dark pixels that may be the needle ──
+    # CLAHE evens out the contrast in each small area (helps with shadows and glare)
     blur = cv2.GaussianBlur(gray, (3, 3), 0)
 
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
     eq = clahe.apply(blur)
 
+    # Adaptive threshold: a pixel is "dark" if darker than its neighbourhood (white = 255 in the mask)
     binary = cv2.adaptiveThreshold(eq, 255, cv2.ADAPTIVE_THRESH_MEAN_C, cv2.THRESH_BINARY_INV, 31, 8, )
 
+    # Keep only a ring between 28% and 86% of the radius (no hub, no outer rim)
     annulus = np.zeros_like(binary)
     cv2.circle(annulus, (cx, cy), int(FULL_OUTER_MASK_FRAC * r), 255, -1)
     cv2.circle(annulus, (cx, cy), int(FULL_INNER_MASK_FRAC * r), 0, -1)
     binary = cv2.bitwise_and(binary, annulus)
 
+    # Opening removes small specks; closing fills small holes in the needle
     kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
     binary = cv2.morphologyEx(binary, cv2.MORPH_OPEN, kernel, iterations=1)
     binary = cv2.morphologyEx(binary, cv2.MORPH_CLOSE, kernel, iterations=2)
@@ -271,9 +268,11 @@ def _make_reading_mask(full_mask, cx, cy, r):
 
     return reading_mask
 
-    # ── Method 1: Ray-strip scorer ────────────────────────────────────────────────
+# ── Method 1: Ray-strip scorer ────────────────────────────────────────────────
 
 def _ray_strip_score(binary, cx, cy, ang_deg, r0, r1, strip_half_width=STRIP_HALF_WIDTH, n=RAY_SAMPLES):
+    # Score one ray from the centre at angle ang_deg: how much dark mask lies along it.
+    # (ux, uy) points along the ray, (px, py) across it, for a strip a few pixels wide.
     h, w = binary.shape[:2]
     a = math.radians(ang_deg)
 
@@ -287,6 +286,7 @@ def _ray_strip_score(binary, cx, cy, ang_deg, r0, r1, strip_half_width=STRIP_HAL
     support = []
     weighted_sum = 0.0
 
+    # Walk outwards along the ray; at each step look across the strip
     for rr in radii:
         vals = []
         for off in range(-strip_half_width, strip_half_width + 1):
@@ -298,10 +298,12 @@ def _ray_strip_score(binary, cx, cy, ang_deg, r0, r1, strip_half_width=STRIP_HAL
         hit = 1 if sum(vals) >= max(1, len(vals) // 2) else 0
         support.append(hit)
 
+        # dark pixels further out count more (the needle's tip is what matters)
         if hit:
             weight = (rr / max(r1, 1.0)) ** 1.5
             weighted_sum += weight
 
+    # best_run = the longest unbroken stretch of dark: a needle is one solid line
     best_run = 0
     cur_run = 0
     for s in support:
@@ -317,6 +319,7 @@ def _ray_strip_score(binary, cx, cy, ang_deg, r0, r1, strip_half_width=STRIP_HAL
     return float(score), int(total_hits), int(best_run)
 
 def _ray_angle(reading_mask, cx, cy, r):
+    # Method 1: try every angle and keep the ray with the best score
     best_ang = None
     best_score = -1e9
 
@@ -328,6 +331,8 @@ def _ray_angle(reading_mask, cx, cy, r):
 
         if hits < RAY_MIN_HITS or run < RAY_MIN_RUN:
             continue
+        # Also score the rays 3 degrees either side: a real needle is thick, so they
+        # should be dark too; a thin printed line is not
         s1, _, _ = _ray_strip_score(reading_mask, cx, cy, (ang - NEIGHBOR_OFFSET_DEG) % 360.0, r0, r1, strip_half_width=1, n=60)
         s2, _, _ = _ray_strip_score(reading_mask, cx, cy, (ang + NEIGHBOR_OFFSET_DEG) % 360.0, r0, r1, strip_half_width=1, n=60)
 
@@ -339,9 +344,10 @@ def _ray_angle(reading_mask, cx, cy, r):
 
     return best_ang
 
-    # ── Method 2: Contour estimator ───────────────────────────────────────────────
+# ── Method 2: Contour estimator ───────────────────────────────────────────────
 
 def _contour_angle(reading_mask, cx, cy, r):
+    # Method 2: look at each dark blob (contour) in the mask and the direction it points in
     contours, _ = cv2.findContours(reading_mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
 
     best_ang = None
@@ -352,6 +358,7 @@ def _contour_angle(reading_mask, cx, cy, r):
         if area < 8:
             continue
 
+        # Keep the blob's outline points that lie in the middle band of the dial
         pts = cnt[:, 0, :].astype(np.float32)
         dx = pts[:, 0] - cx
         dy = pts[:, 1] - cy
@@ -362,6 +369,7 @@ def _contour_angle(reading_mask, cx, cy, r):
         if len(outer_pts) < 5:
             continue
 
+        # Unit vectors from the centre to each point; their average points along the blob
         vx = outer_pts[:, 0] - cx
         vy = outer_pts[:, 1] - cy
         norms = np.sqrt(vx**2 + vy**2) + 1e-6
@@ -370,6 +378,7 @@ def _contour_angle(reading_mask, cx, cy, r):
 
         mean_x = float(np.mean(ux))
         mean_y = float(np.mean(uy))
+        # strength near 1: all points in one direction (needle-like); near 0: spread around
         strength = float(np.hypot(mean_x, mean_y))
 
         if strength < 0.15:
@@ -386,14 +395,16 @@ def _contour_angle(reading_mask, cx, cy, r):
 
     return best_ang
 
-    # ── Method 3: Constrained Hough line estimator ────────────────────────────────
+# ── Method 3: Constrained Hough line estimator ────────────────────────────────
 
 def _line_centre_dist(cx, cy, x1, y1, x2, y2):
+    # Distance from the centre (cx, cy) to the straight line through the two end points
     num = abs((y2 - y1) * cx - (x2 - x1) * cy + x2 * y1 - y2 * x1)
     den = math.hypot(y2 - y1, x2 - x1) + 1e-6
     return num / den
 
 def _line_angle(reading_mask, cx, cy, r):
+    # Method 3: find straight line segments in the mask (probabilistic Hough transform)
     lines = cv2.HoughLinesP(reading_mask, rho=1, theta=np.pi / 180, threshold=LINE_HOUGH_THRESHOLD, minLineLength=int(LINE_MIN_LEN_FRAC * r), maxLineGap=LINE_MAX_GAP, )
 
     if lines is None:
@@ -410,15 +421,18 @@ def _line_angle(reading_mask, cx, cy, r):
         near = min(d1, d2)
         far = max(d1, d2)
 
+        # Keep only lines that start near the centre and end in the needle's band
         if near > 0.40 * r:
             continue
         if far < 0.35 * r or far > 0.80 * r:
             continue
 
+        # ...and that point at the centre (a needle does; a printed tick mark doesn't)
         lc = _line_centre_dist(cx, cy, x1, y1, x2, y2)
         if lc > 0.18 * r:
             continue
 
+        # the end further from the centre is the needle's tip
         if d1 > d2:
             tip = (x1, y1)
         else:
@@ -435,12 +449,14 @@ def _line_angle(reading_mask, cx, cy, r):
 
     return best_ang
 
-    # ── Angle combination ──────────────────────────────────────────────────────────
+# ── Angle combination ──────────────────────────────────────────────────────────
 
 def _circular_diff_deg(a, b):
+    # Difference between two angles going the short way round: 350 and 10 are 20 apart
     return abs((a - b + 180.0) % 360.0 - 180.0)
 
 def _mean_angle_deg(angles):
+    # Average of angles as an average of directions, so the mean of 350 and 10 is 0 (not 180)
     rs = np.radians(angles)
     x = np.mean(np.cos(rs))
     y = np.mean(np.sin(rs))
@@ -452,6 +468,7 @@ def _combine_angles(candidates):
    candidates: dict like {'ray': angle_or_None, 'contour': angle_or_None, 'line':
     angle_or_None}
        """
+    # Drop the methods that found nothing
     valid = {k: v for k, v in candidates.items() if v is not None}
 
     if not valid:
@@ -464,6 +481,8 @@ def _combine_angles(candidates):
     best_group = []
     best_spread = 999.0
 
+    # For each method, collect the methods within 18 degrees of it. Keep the biggest
+    # group; between groups of the same size, keep the tighter one (smaller spread).
     for i in range(len(angles)):
         group = [names[i]]
         base = angles[i]
@@ -491,6 +510,7 @@ def _combine_angles(candidates):
                 best_group = group
                 best_spread = spread
 
+    # The answer: the average angle of the agreeing group
     group_angles = [valid[n] for n in best_group]
     combined = _mean_angle_deg(group_angles)
 
@@ -511,14 +531,16 @@ def _combine_angles(candidates):
     conf = max(0.05, base_conf * (1.0 - 0.6 * spread_penalty))
     return combined, conf, best_group
 
-    # ── Needle reading ─────────────────────────────────────────────────────────────
+# ── Needle reading ─────────────────────────────────────────────────────────────
 
 def _read_needle(img_arr, cx, cy, r, gauge_index, debug):
+    # ── Steps 3-5 for one dial ──
     gray = cv2.cvtColor(img_arr, cv2.COLOR_BGR2GRAY)
 
     full_mask = _make_full_dark_mask(gray, cx, cy, r)
     reading_mask = _make_reading_mask(full_mask, cx, cy, r)
 
+    # the three methods, each on the same mask
     ray_ang = _ray_angle(reading_mask, cx, cy, r)
     contour_ang = _contour_angle(reading_mask, cx, cy, r)
     line_ang = _line_angle(reading_mask, cx, cy, r)
@@ -533,6 +555,7 @@ def _read_needle(img_arr, cx, cy, r, gauge_index, debug):
             _save_debug(f"failed_binary_{gauge_index}.png", reading_mask)
         return None, None, None, 0.0
 
+    # Angle -> digit happens in _run_dial; here, also a tip point for the pictures
     raw_rel_ang = _relative_angle(combined_ang)
 
     tip_x = int(round(cx + 0.65 * r * math.sin(math.radians(combined_ang))))
@@ -542,6 +565,7 @@ def _read_needle(img_arr, cx, cy, r, gauge_index, debug):
     print(f"      🎯 Combined: abs={combined_ang:.1f}° " f"raw_rel={raw_rel_ang:.1f}°     confidence={conf:.2f}   using={used}" )
 
     if debug:
+        # Debug picture ("storyboard"): mask on the left, dial with circle, ticks and needle on the right
         vis = img_arr.copy()
         cv2.circle(vis, (cx, cy), r, (0, 0, 220), 2)
         _draw_ticks(vis, cx, cy, r)
@@ -556,9 +580,10 @@ def _read_needle(img_arr, cx, cy, r, gauge_index, debug):
 
     return tip, combined_ang, raw_rel_ang, conf
 
-    # ── Single dial pipeline ───────────────────────────────────────────────────────
+# ── Single dial pipeline ───────────────────────────────────────────────────────
 
 def _run_dial(img_arr, counter_clockwise, gauge_index, debug, hub_centre=False):
+    # Step 1: resize the crop to CROP_SIZE px wide (the tuning above assumes that size)
     h, w = img_arr.shape[:2]
     if w != CROP_SIZE:
         scale = CROP_SIZE / w
@@ -573,31 +598,30 @@ def _run_dial(img_arr, counter_clockwise, gauge_index, debug, hub_centre=False):
 
     cx, cy, r = calib
     print(f"        ⭕ Circle: centre=({cx},{cy}) r={r}px")
+    # 5-dial meters: measure from the needle's hub instead of the printed ring's centre
     if hub_centre:
         hx, hy = _hub_centre(img_arr, cx, cy, r)
         if (hx, hy) != (cx, cy):
             print(f"        🎯 Hub: centre=({hx},{hy})  moved {math.hypot(hx - cx, hy - cy):.1f}px")
         cx, cy = hx, hy
-    tip, abs_ang, raw_rel_ang, conf = _read_needle(img_arr, cx, cy, r, gauge_index, debug)
+    tip, _, raw_rel_ang, conf = _read_needle(img_arr, cx, cy, r, gauge_index, debug)
 
     if tip is None:
         if debug:
             _save_debug(f"failed_crop_{gauge_index}.png", img_arr)
         return 0, None, 0.0
 
+    # Step 6 (first half): angle -> digit, after mirroring counter-clockwise dials
     rel_ang_cw = _to_unified_cw(raw_rel_ang, counter_clockwise)
     digit = _digit_from_angle(rel_ang_cw)
 
     print(f"        🔄 Dial direction: {'CCW ↺' if counter_clockwise else 'CW ↻'}")
     print(f"        📐 Unified CW angle={rel_ang_cw:.1f}° -> lower digit={digit}")
     return int(digit), float(rel_ang_cw), float(conf)
-    # ── Public API ─────────────────────────────────────────────────────────────────
+# ── Public API ─────────────────────────────────────────────────────────────────
 
 def r_main(cropped_gauges, debug=False, first_ccw=False, hub_centre=False):
-    # first_ccw: True if the 1,000 dial turns counter-clockwise. Neighbouring
-    # dials always alternate, but which way the 1,000 dial turns differs per meter.
-    # hub_centre: measure angles from the needle's hub instead of the fitted
-    # circle. Helps meters whose pointer hub is round; hurts teardrop pointers.
+    # ── r_main: read every dial crop, then make the dials agree ──
     n = len(cropped_gauges)
     if n == 0:
         print("   ⚠️ No gauge crops to read.")
@@ -611,6 +635,7 @@ def r_main(cropped_gauges, debug=False, first_ccw=False, hub_centre=False):
     rel_angles = []
     confidences = []
 
+    # Read each dial on its own first
     for i, crop in enumerate(cropped_gauges):
         ccw = (i % 2 == 1) != first_ccw   # default: 1k=CW, 10k=CCW, 100k=CW, 1M=CCW
         place = 1000 * (10 ** i)
@@ -627,6 +652,7 @@ def r_main(cropped_gauges, debug=False, first_ccw=False, hub_centre=False):
     print(f"     Rel angles     (right->left) : {[f'{a:.1f}°' if a is not None else 'None' for a in rel_angles]}")
     print(f"     Confidence     (right->left) : {[f'{c:.2f}' for c in confidences]}")
     print("\n   Checking neighbouring dials agree ...")
+    # Step 6 (second half): fix needles that disagree with their neighbours, then round to digits
     chosen = _resolve_dials(rel_angles)
     for i, (a, b) in enumerate(zip(rel_angles, chosen)):
         if a is None:
@@ -636,6 +662,7 @@ def r_main(cropped_gauges, debug=False, first_ccw=False, hub_centre=False):
     corrected = _digits_from_angles(chosen)
     print(f"    Corrected   (right->left) : {corrected}")
 
+    # Digits right -> left: digit i is worth 1000 x 10^i cubic feet
     reading = sum(d * 1000 * (10 ** i) for i, d in enumerate(corrected))
     left_to_right = list(reversed(corrected))
     left_str = "".join(str(d) for d in left_to_right)
